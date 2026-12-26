@@ -436,6 +436,7 @@ dependencies = [
  "aes",
  "anyhow",
  "clap",
+ "flate2",
  "libc",
  "md-5",
  "memmap2",

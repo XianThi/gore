@@ -6,6 +6,37 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+* **Key recovery for packs whose table is plain but whose files are encrypted.** `gore` used to
+  look for the key only in the (encrypted) file table, so a pack that encrypts individual files
+  opened fine and then produced garbage. The oracle is now chosen from the pack layout: the
+  encrypted table when there is one, otherwise the smallest encrypted file, whose
+  `FileAccessEncrypted` header carries the plaintext length and MD5 and therefore proves a
+  candidate key by decrypting it.
+* **Hex encoded keys are searched first.** A 64 character hex key in a binary, script or string
+  table needs no AES to spot (every byte is a hex digit), so the whole buffer is swept for that
+  shape before the raw 32 byte pass. Keys that a raw sweep cannot find — those stored only as
+  text — are now recovered.
+* **Web exports are searched**: a neighbouring `index.wasm` and its `.js` glue are scanned for the
+  key, not just executables and shared libraries (`.dll`, `.so`, `.dylib`).
+* **`gore extract --gunzip`** decompresses the gzip streams some games keep inside the pack (JSON
+  data tables, mostly), which are otherwise written byte for byte.
+
+### Fixed
+
+* Decryption no longer trusts the `size` column of the file table. It is the plaintext length in
+  most packs but the on-disk length in others (repacked or exported by a fork), and comparing it
+  against the decrypted data reported good files as corrupt. For an encrypted entry the length now
+  comes from the blob header, which is authoritative, and the MD5 check runs on the stored bytes
+  before any `--gunzip` rewrite.
+* **`gore recover` on an encrypted pack.** The key was only recovered when the *file table* was
+  encrypted, so a pack with a plain table and encrypted files reached GDRE without a key. Even
+  with the right key GDRE rejects such a pack: it verifies each entry's MD5 against the `size`
+  column (the on-disk length here) and reports every file as "checksum failed". `gore` now
+  recovers the key for either layout, decrypts and verifies the pack itself into `<out>_raw`, and
+  runs GDRE on that directory.
+
 ## [0.5.0] — 2026-11-05
 
 ### Added

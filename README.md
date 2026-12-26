@@ -66,6 +66,24 @@ Use Godot editor version 3.7.0 to edit the project.
 * project recovered into ./brotato_project
 ```
 
+An encrypted pack is unpacked by `gore` before GDRE runs, into `<out>_raw`:
+
+```
+* encrypted pack (dir: false, files: true), recovering the key...
+* key found at offset 38898287 of index.wasm (2.0s)
+* unpacking into ./project_raw for GDRE
+* 991 files unpacked (328 decrypted, 0 checksum mismatches)
+* running ~/.local/share/gore/gdre_tools.x86_64
+  --headless
+  --recover=./project_raw
+  --output=./project
+```
+
+GDRE refuses packs whose file table records the on-disk length of an encrypted entry instead of
+the plaintext length (it reports every file as "checksum failed" and stops with an encryption
+error), so `gore` does the decryption itself and gives GDRE a directory of already verified
+files. The `<out>_raw` directory is left in place: it is the plain extraction of the pack.
+
 ---
 
 ## Why this exists
@@ -148,6 +166,7 @@ Options:
       --gdre <PATH>   Path to the GDRE Tools binary
       --scan <PATH>   Extra files to scan for the encryption key
       --wordlist <F>  Wordlist for password based key recovery
+      --gunzip        (extract) decompress gzip streams found inside the pack
   -v, --verbose       Print more details
 ```
 
@@ -221,18 +240,35 @@ gore recover game.pck --dry-run
 
 The Godot exporter embeds the 256 bit pack key inside the game binary. `gore` uses the pack
 itself as an **oracle** to tell a real key from the millions of random 32 byte windows in a
-binary:
+binary.
 
-1. The encrypted file table is read from the pack. Its header is
-   `[MD5 of the plaintext][plaintext length][IV][AES-256-CFB ciphertext]`.
-2. The table always starts with the length of the first file path, followed by the path itself,
-   so a correct key produces a plausible path header and a wrong one produces noise.
-3. Every 32 byte window of the binary (or of the executable sitting next to the pack) is tried.
-   The first blocks are decrypted and checked against the expected structure — this is cheap
-   enough to scan a 1 GB binary in seconds, and it runs on every core.
-4. Every surviving candidate is confirmed by decrypting the **whole** file table and comparing
-   its MD5, so a reported key is never a false positive.
-5. If no key is embedded in the binary, `gore` falls back to a password wordlist, deriving the
+There are two encryption layouts, and they need different oracles:
+
+* **encrypted file table** (the option most games tick) — the key can be checked without touching
+  any file, because the table's header is
+  `[MD5 of the plaintext][plaintext length][IV][AES-256-CFB ciphertext]` and always starts with
+  the length of the first file path followed by the path itself. A correct key produces a
+  plausible path header, a wrong one produces noise.
+* **plain table, encrypted files** — the table opens without any key and tells you every path,
+  offset, size and MD5, but each entry is a `FileAccessEncrypted` blob. Here `gore` picks the
+  smallest encrypted file as the oracle: its blob header stores the plaintext length and the MD5
+  of the plaintext, so a candidate key is accepted only when the decrypted bytes actually hash to
+  the value the pack recorded. This is the layout `gore` used to fail on, because it assumed the
+  key always guarded the table.
+
+The search itself:
+
+1. Each 32 byte window of the binary (or of the executable sitting next to the pack) is tried.
+   The first blocks are decrypted and checked against the oracle — cheap enough to scan a 1 GB
+   binary in seconds, and it runs on every core.
+2. Every surviving candidate is confirmed against the **whole** oracle blob (and, for a
+   directory-only oracle, by parsing the complete table), so a reported key is never a false
+   positive.
+3. Hex encoded keys come first. A key is just as often stored as 64 ASCII characters — in a
+   decompiled script, a config file, or the string table of a web export — and testing whether 64
+   consecutive bytes are hex digits needs no AES at all, so this pass costs almost nothing and
+   finds keys a raw 32 byte sweep cannot.
+4. If no key is embedded in the binary, `gore` falls back to a password wordlist, deriving the
    key the way Godot does (`MD5(password)` as its 32 character hex text) or using the password
    verbatim.
 
@@ -244,12 +280,17 @@ is searched if that fails, split into 1 MiB chunks across every core. A cheap by
 pre-filter skips low-entropy windows before the AES probe, and the final exhaustive pass turns
 it off so even a degenerate key (all zeros, a repeated byte) is still found.
 
-If the key is not stored verbatim in the binary (some games assemble it at startup, or a fork
-splits or XORs it), point `--scan` at a memory dump of the running game: the same oracle finds
-the key wherever it appears as 32 contiguous bytes.
+Sibling files are scanned too, not just executables: a web export keeps the key inside
+`index.wasm` and a desktop build may hide it in a shipped `.dll`/`.so`. `--scan` adds any other
+file, which is how you point `gore` at a memory dump of a game that assembles its key at startup.
 
-That is also why encrypted games are rare in practice: enabling pack encryption requires
-building custom export templates, so almost every commercial Godot game ships unencrypted.
+AES-256-CFB detail worth knowing when reimplementing this: CFB always runs the *encryption*
+key schedule, even when decrypting. Setting up the key with `AES_set_decrypt_key` (the obvious
+choice, `openssl enc -d -aes-256-cfb` reads that way) silently produces garbage instead of an
+error, and every key in the world then looks wrong.
+
+Encrypted games are rare in practice: enabling pack encryption requires building custom export
+templates, so almost every commercial Godot game ships unencrypted.
 
 ---
 
@@ -341,7 +382,9 @@ The test suite builds synthetic packs for every format (`v0`, `v1`, `v2`, `v4`),
 pack with a known key, a pack appended to a fake binary, a key hidden in a binary, packs whose
 `GDPC` magic was renamed (standalone and self contained), a key straddling a scan-chunk
 boundary, and the UTF-8 and low-entropy key filters, then checks that each one is parsed,
-decrypted and extracted again. Two extra tests cover the CLI surface.
+decrypted and extracted again. A **plain table with encrypted files** is covered end to end: the
+key is recovered from the file oracle, then the files are decrypted and their MD5 verified. A key
+stored as 64 ASCII hex characters is covered too. Two extra tests cover the CLI surface.
 
 Layout:
 

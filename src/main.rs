@@ -82,6 +82,9 @@ enum Command {
     Extract {
         /// The game file
         file: PathBuf,
+        /// Decompress gzip streams found inside the pack (JSON tables and the like)
+        #[arg(long)]
+        gunzip: bool,
     },
     /// Recover the full Godot project (needs GDRE Tools)
     Recover {
@@ -152,7 +155,7 @@ fn run() -> Result<()> {
     match &cli.command {
         Command::Info { file, no_key } => cmd_info(&cli, file, *no_key),
         Command::Key { file } => cmd_key(&cli, file),
-        Command::Extract { file } => cmd_extract(&cli, file),
+        Command::Extract { file, gunzip } => cmd_extract(&cli, file, *gunzip),
         Command::Recover {
             file,
             dry_run,
@@ -218,6 +221,13 @@ impl Game {
         let start = self.header.dir_offset as usize + 4;
         self.data.get(start..).map(|s| s.to_vec())
     }
+    fn has_encrypted_files(&self) -> bool {
+        // Pck::open anahtarsız da çağrılabilir; şifreli dosyalar sadece "encrypted" işaretlenir.
+        match Pck::open(&self.data, self.header.clone(), None) {
+            Ok(p) => p.entries.iter().any(|e| e.encrypted()),
+            Err(_) => false,
+        }
+    }
 }
 
 fn cmd_info(cli: &Cli, file: &Path, no_key: bool) -> Result<()> {
@@ -241,14 +251,27 @@ fn cmd_info(cli: &Cli, file: &Path, no_key: bool) -> Result<()> {
         );
     }
     println!("flags            {:#06x}", header.flags);
-    println!("  dir encrypted  {}", header.dir_encrypted());
+    // Parsing the table is not free, so ask once and reuse the answer.
+    let files_encrypted = game.has_encrypted_files();
+    let any_encrypted = header.dir_encrypted() || files_encrypted;
+    if any_encrypted {
+        println!(
+            "encrypted        yes (dir: {}, files: {})",
+            header.dir_encrypted(),
+            files_encrypted
+        );
+    }
     println!("  rel file base  {}", header.rel_filebase());
     println!("file base        {}", header.file_base);
     println!("dir offset       {}", header.dir_offset);
 
     let mut key: Option<[u8; KEY_LEN]> = cli.key.as_deref().and_then(parse_key);
-    if header.dir_encrypted() && key.is_none() && !no_key {
-        eprintln!("* directory is encrypted, recovering the key...");
+    if any_encrypted && key.is_none() && !no_key {
+        eprintln!(
+            "* encrypted pack (dir: {}, files: {}), recovering the key...",
+            header.dir_encrypted(),
+            files_encrypted
+        );
         key = recover_key(cli, &game)?;
     }
 
@@ -256,7 +279,16 @@ fn cmd_info(cli: &Cli, file: &Path, no_key: bool) -> Result<()> {
         Some(k) => {
             println!("key              {}", crypto::format_hex_key(&k));
             match Pck::open(&game.data, header.clone(), Some(&k)) {
-                Ok(p) => print_entries(&p),
+                Ok(p) => {
+                    print_entries(&p);
+                    if files_encrypted {
+                        match verify_one_file(&game.data, &p, &k) {
+                            Ok(Some(path)) => println!("decrypt check    ok ({path})"),
+                            Ok(None) => println!("decrypt check    n/a (no encrypted file)"),
+                            Err(e) => println!("decrypt check    FAILED ({e:#})"),
+                        }
+                    }
+                }
                 Err(e) => eprintln!("* cannot open the pack with that key: {e:#}"),
             }
         }
@@ -294,8 +326,8 @@ fn print_entries(p: &Pck) {
 
 fn cmd_key(cli: &Cli, file: &Path) -> Result<()> {
     let game = Game::open(file)?;
-    if !game.header.dir_encrypted() {
-        println!("the pack directory is not encrypted, no key needed");
+    if !game.header.dir_encrypted() && !game.has_encrypted_files() {
+        println!("the pack directory or files are not encrypted, no key needed");
         return Ok(());
     }
     if let Some(key) = cli.key.as_deref().and_then(parse_key) {
@@ -311,22 +343,20 @@ fn cmd_key(cli: &Cli, file: &Path) -> Result<()> {
     }
 }
 
-fn cmd_extract(cli: &Cli, file: &Path) -> Result<()> {
+fn cmd_extract(cli: &Cli, file: &Path, gunzip: bool) -> Result<()> {
     let game = Game::open(file)?;
     let out = cli
         .out
         .clone()
         .unwrap_or_else(|| default_out(&game.path, "extracted"));
+    let needs_key = game.header.dir_encrypted() || game.has_encrypted_files();
     let key = match cli.key.as_deref().and_then(parse_key) {
         Some(k) => Some(k),
-        None => {
-            if game.header.dir_encrypted() {
-                eprintln!("* directory is encrypted, recovering the key...");
-                recover_key(cli, &game)?
-            } else {
-                None
-            }
+        None if needs_key => {
+            eprintln!("* encrypted pack (dir or files), recovering the key...");
+            recover_key(cli, &game)?
         }
+        None => None,
     };
     let pck =
         Pck::open(&game.data, game.header.clone(), key.as_ref()).context("cannot open the pack")?;
@@ -336,12 +366,19 @@ fn cmd_extract(cli: &Cli, file: &Path) -> Result<()> {
         out.display()
     );
     let start = Instant::now();
-    let stats = extract::extract(&game.data, &pck, &out, key.as_ref())?;
+    let stats = extract::extract_with(
+        &game.data,
+        &pck,
+        &out,
+        key.as_ref(),
+        extract::ExtractOptions { gunzip },
+    )?;
     eprintln!(
-        "* done in {:.1}s: {} written, {} decrypted, {} skipped",
+        "* done in {:.1}s: {} written, {} decrypted, {} decompressed, {} skipped",
         start.elapsed().as_secs_f64(),
         stats.written,
         stats.decrypted,
+        stats.decompressed,
         stats.skipped
     );
     if !stats.checksum_errors.is_empty() {
@@ -364,20 +401,27 @@ fn cmd_recover(cli: &Cli, file: &Path, dry_run: bool, no_plugins: bool) -> Resul
     // A directory is already an unpacked project. This is what you want when a
     // game ships extra packs (a DLC, for instance): extract every pack into the
     // same directory, later packs overwriting earlier ones, and recover that.
+    // An encrypted pack cannot be handed to GDRE directly: GDRE verifies the MD5 of every
+    // encrypted entry against the `size` column of the file table, and that column is the
+    // on-disk length in some packs (the one this tool was built for included), so a perfectly
+    // good key is reported as "checksum failed". gore extracts and verifies the pack itself,
+    // which leaves GDRE a plain directory to recover.
     let (target, key) = if file.is_dir() {
         (file.to_path_buf(), None)
     } else {
         let game = Game::open(file)?;
+        let files_encrypted = game.has_encrypted_files();
+        let dir_encrypted = game.header.dir_encrypted();
         let key = match cli.key.as_deref().and_then(parse_key) {
             Some(k) => Some(k),
-            None => {
-                if game.header.dir_encrypted() {
-                    eprintln!("* directory is encrypted, recovering the key...");
-                    recover_key(cli, &game)?
-                } else {
-                    None
-                }
+            None if dir_encrypted || files_encrypted => {
+                eprintln!(
+                    "* encrypted pack (dir: {dir_encrypted}, files: {files_encrypted}), \
+                     recovering the key..."
+                );
+                recover_key(cli, &game)?
             }
+            None => None,
         };
         (game.path.clone(), key)
     };
@@ -398,11 +442,47 @@ fn cmd_recover(cli: &Cli, file: &Path, dry_run: bool, no_plugins: bool) -> Resul
         }
     }
 
+    // Encrypted packs are unpacked by gore first (see above); everything else goes to GDRE
+    // as is.
+    let mut gdre_key = key;
+    let mut target = target;
+    // Encrypted packs are unpacked and verified by gore first; GDRE only ever sees a directory.
+    let staging = (!file.is_dir() && gdre_key.is_some()).then(|| {
+        let name = out
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "recovered".to_string());
+        out.with_file_name(format!("{name}_raw"))
+    });
+    if let Some(staging) = staging.as_ref() {
+        if dry_run {
+            eprintln!(
+                "* (dry run: nothing is unpacked; {} would hold the verified files)",
+                staging.display()
+            );
+        } else {
+            std::fs::create_dir_all(staging)
+                .with_context(|| format!("could not create {}", staging.display()))?;
+            let k = gdre_key.take().expect("checked just above");
+            let game = Game::open(&target)?;
+            let pck = Pck::open(&game.data, game.header.clone(), Some(&k))?;
+            eprintln!("* unpacking into {} for GDRE", staging.display());
+            let stats = extract::extract(&game.data, &pck, staging, Some(&k))?;
+            eprintln!(
+                "* {} files unpacked ({} decrypted, {} checksum mismatches)",
+                stats.written,
+                stats.decrypted,
+                stats.checksum_errors.len()
+            );
+        }
+        target = staging.clone();
+    }
+
     let mut args: Vec<String> = vec![
         "--headless".to_string(),
         format!("--recover={}", target.display()),
     ];
-    if let Some(k) = key.as_ref() {
+    if let Some(k) = gdre_key.as_ref() {
         args.push(format!("--key={}", crypto::format_hex_key(k)));
     }
     args.push(format!("--output={}", out.display()));
@@ -421,7 +501,7 @@ fn cmd_recover(cli: &Cli, file: &Path, dry_run: bool, no_plugins: bool) -> Resul
         let game_dir = if file.is_dir() {
             None
         } else {
-            target.parent().map(Path::to_path_buf)
+            file.parent().map(Path::to_path_buf)
         };
         restore_plugins(&out, game_dir.as_deref());
     }
@@ -618,15 +698,37 @@ fn parse_key(s: &str) -> Option<[u8; KEY_LEN]> {
 ///     pack itself as an oracle,
 ///  3. password wordlist.
 fn recover_key(cli: &Cli, game: &Game) -> Result<Option<[u8; KEY_LEN]>> {
-    let dir_data = game
-        .encrypted_dir()
-        .context("the pack directory is not encrypted")?;
-    let oracle = Oracle::new(&dir_data).context("cannot read the encrypted file table")?;
+    let oracle = if game.header.dir_encrypted() {
+        let dir = game.encrypted_dir().context("dir_encrypted() returned None")?;
+        Oracle::new(&dir).context("cannot read the encrypted file table")?
+    } else {
+        // The directory is readable but the files are encrypted: use one of those files as
+        // the oracle. `oracle_for_pack` applies the file base itself and reads the blob
+        // header, so it works whatever the entry's `size` means.
+        let pck = Pck::open(&game.data, game.header.clone(), None)
+            .context("cannot read the plaintext file table")?;
+        keyfind::oracle_for_pack(&game.data, &pck)
+            .context("cannot read an encrypted file to use as the oracle")?
+            .context("the pack has no encrypted file to use as the oracle")?
+    };
 
     let sources = key_sources(cli, game);
     if sources.is_empty() {
         eprintln!("* no candidate file to scan for the key");
     }
+
+    // In directory mode the oracle is only a structural filter, so every candidate has to be
+    // confirmed by decrypting the real table. In file mode the oracle already checks the
+    // plaintext MD5 of a whole file, which is definitive: a false positive would need a
+    // 128 bit MD5 collision.
+    let verify_oracle = oracle.clone();
+    let verify: Box<dyn Fn(&[u8; KEY_LEN]) -> bool + Sync> = if game.header.dir_encrypted() {
+        Box::new(|key: &[u8; KEY_LEN]| {
+            Pck::open(data_view(game), game.header.clone(), Some(key)).is_ok()
+        })
+    } else {
+        Box::new(move |key: &[u8; KEY_LEN]| verify_oracle.test(key, Tier::Strict).is_some())
+    };
 
     for source in &sources {
         let data = match File::open(source) {
@@ -645,27 +747,46 @@ fn recover_key(cli: &Cli, game: &Game) -> Result<Option<[u8; KEY_LEN]>> {
         );
         let started = Instant::now();
 
-        // The pack is the oracle: only a key that really decrypts the file table is
-        // accepted, so false positives are impossible.
-        let verify = |key: &[u8; KEY_LEN]| -> bool {
-            Pck::open(data_view(game), game.header.clone(), Some(key)).is_ok()
-        };
+        // A key copied as text (`"06da…"`, 64 hex characters) is common and very cheap to
+        // test: one hex-digit check per offset, no AES. Try it before the raw sweep.
+        let whole = 0..data.len();
+        for tier in [Tier::Strict, Tier::Loose, Tier::Weak, Tier::Utf8] {
+            if let Some(hit) = keyfind::scan_hex(&data, &oracle, std::slice::from_ref(&whole), 1, tier, &verify)
+            {
+                eprintln!(
+                    "* key found as hex text at offset {} of {} ({:.1}s)",
+                    hit.offset,
+                    source.display(),
+                    started.elapsed().as_secs_f64()
+                );
+                return Ok(Some(hit.key));
+            }
+        }
 
         // Passes from fast to exhaustive. `prefilter` skips low-entropy windows before the
         // AES probe (a big win on real binaries); it is turned off for the exhaustive tail so
         // a degenerate key is never missed.
-        for (tier, step, narrowed, prefilter) in [
-            (Tier::Strict, 1, true, true),
-            (Tier::Loose, 1, true, true),
-            (Tier::Strict, 8, false, true),
-            (Tier::Strict, 1, false, true),
-            (Tier::Loose, 8, false, true),
-            (Tier::Loose, 1, false, true),
-            (Tier::Weak, 8, false, true),
-            (Tier::Weak, 1, false, false),
-            // Last resort: a first filename that is not ASCII (UTF-8 / non-Latin names).
-            (Tier::Utf8, 1, false, false),
-        ] {
+        //
+        // In file mode the oracle is definitive and one probe is cheap (a short AES-CFB pass
+        // plus one MD5), so the tier ladder collapses: only the prefilter on/off pair is left,
+        // which cuts whole-file passes from nine down to two.
+        let passes: &[(Tier, usize, bool, bool)] = if oracle.is_file_mode() {
+            &[(Tier::Strict, 1, false, true), (Tier::Strict, 1, false, false)]
+        } else {
+            &[
+                (Tier::Strict, 1, true, true),
+                (Tier::Loose, 1, true, true),
+                (Tier::Strict, 8, false, true),
+                (Tier::Strict, 1, false, true),
+                (Tier::Loose, 8, false, true),
+                (Tier::Loose, 1, false, true),
+                (Tier::Weak, 8, false, true),
+                (Tier::Weak, 1, false, false),
+                // Last resort: a first filename that is not ASCII (UTF-8 / non-Latin names).
+                (Tier::Utf8, 1, false, false),
+            ]
+        };
+        for &(tier, step, narrowed, prefilter) in passes {
             let scan_ranges: Vec<std::ops::Range<usize>> = if narrowed {
                 ranges.clone()
             } else {
@@ -738,6 +859,11 @@ fn data_view(game: &Game) -> &[u8] {
     &game.data
 }
 
+/// Reports whether a recovered key really decrypts a file of the pack (`gore info` check).
+fn verify_one_file(data: &[u8], pck: &Pck, key: &[u8; KEY_LEN]) -> Result<Option<String>> {
+    extract::verify_one_encrypted(data, pck, key)
+}
+
 /// The files that may contain the key: the game binary itself and its siblings.
 fn key_sources(cli: &Cli, game: &Game) -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
@@ -753,7 +879,8 @@ fn key_sources(cli: &Cli, game: &Game) -> Vec<PathBuf> {
         push(game.path.clone(), &mut out);
     }
 
-    // Sibling files: the executable usually sits next to the .pck.
+    // Sibling files: the executable usually sits next to the .pck, and web exports put the key
+    // in `index.wasm` / a `.js` glue file instead of a real executable.
     if let Some(dir) = game.path.parent() {
         if let Ok(entries) = std::fs::read_dir(dir) {
             let mut siblings: Vec<PathBuf> = entries
@@ -767,7 +894,20 @@ fn key_sources(cli: &Cli, game: &Game) -> Vec<PathBuf> {
                         .unwrap_or_default();
                     matches!(
                         ext.as_str(),
-                        "exe" | "x86_64" | "x86_32" | "bin" | "dll" | "so" | "dylib"
+                        "exe"
+                            | "x86_64"
+                            | "x86_32"
+                            | "bin"
+                            | "dll"
+                            | "so"
+                            | "dylib"
+                            // Web / Android exports: the key is in the engine wasm or the JS glue.
+                            | "wasm"
+                            | "js"
+                            | "mjs"
+                            | "v8"
+                            | "dex"
+                            | "apk"
                     ) || (ext.is_empty()
                         && std::fs::metadata(p)
                             .map(|m| m.len() > 1 << 20)

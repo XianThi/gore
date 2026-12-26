@@ -294,6 +294,128 @@ fn extracts_a_godot_4_0_pack() {
     assert_eq!(std::fs::read(dir.path().join("main.gd")).unwrap(), content);
 }
 
+/// Builds a pack whose *directory is plain* but whose *files are encrypted* — the layout
+/// where the key cannot be found from the table alone and a file has to serve as oracle.
+fn build_file_mode_pack(files: &[(&str, &[u8])], key: &[u8; KEY_LEN]) -> Vec<u8> {
+    let mut data_section: Vec<u8> = Vec::new();
+    let mut table: Vec<u8> = Vec::new();
+    for (path, content) in files {
+        let mut path_bytes = path.as_bytes().to_vec();
+        while path_bytes.len() % 4 != 0 {
+            path_bytes.push(0);
+        }
+        let offset = data_section.len() as u64;
+        let blob = encrypt_blob(content, key, &[0x7bu8; 16]);
+        data_section.extend_from_slice(&blob);
+        table.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+        table.extend_from_slice(&path_bytes);
+        table.extend_from_slice(&offset.to_le_bytes());
+        // Godot stores the plaintext length in the entry; the blob header carries the same
+        // number, which is what the oracle cross-checks.
+        table.extend_from_slice(&(content.len() as u64).to_le_bytes());
+        table.extend_from_slice(&crypto::md5(content));
+        table.extend_from_slice(&PACK_FILE_ENCRYPTED.to_le_bytes());
+    }
+    let file_base = 112u64;
+    let dir_offset = file_base + data_section.len() as u64;
+    let mut pack: Vec<u8> = Vec::new();
+    pack.extend_from_slice(&PACK_MAGIC.to_le_bytes());
+    pack.extend_from_slice(&4u32.to_le_bytes());
+    pack.extend_from_slice(&4u32.to_le_bytes());
+    pack.extend_from_slice(&3u32.to_le_bytes());
+    pack.extend_from_slice(&0u32.to_le_bytes());
+    pack.extend_from_slice(&0u32.to_le_bytes()); // flags: directory is NOT encrypted
+    pack.extend_from_slice(&file_base.to_le_bytes());
+    pack.extend_from_slice(&dir_offset.to_le_bytes());
+    while (pack.len() as u64) < file_base {
+        pack.push(0);
+    }
+    pack.extend_from_slice(&data_section);
+    pack.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    pack.extend_from_slice(&table);
+    pack
+}
+
+#[test]
+fn recovers_the_key_when_only_the_files_are_encrypted() {
+    let key = [0x2fu8; KEY_LEN];
+    let files: Vec<(&str, &[u8])> = vec![
+        ("res://main.gd", b"extends Node\n"),
+        ("res://data/big.json", &[0x41u8; 300]),
+    ];
+    let pack = build_file_mode_pack(&files, &key);
+
+    let start = locate(&pack).unwrap();
+    let header = PckHeader::parse(&pack, start, pack.len() as u64).unwrap();
+    assert!(!header.dir_encrypted(), "the directory must be readable");
+
+    // The table opens without a key, but no file can be decrypted.
+    let opened = Pck::open(&pack, header.clone(), None).unwrap();
+    assert_eq!(opened.entries.len(), 2);
+    assert!(opened.entries.iter().all(|e| e.encrypted()));
+    let dir = tempfile::tempdir().unwrap();
+    assert!(gore::extract::extract(&pack, &opened, dir.path(), None).is_err());
+
+    // The file oracle exposes the plaintext length and MD5, so the raw sweep can find it.
+    let oracle = gore::keyfind::oracle_for_pack(&pack, &opened)
+        .unwrap()
+        .expect("a file oracle must be available");
+    assert!(oracle.is_file_mode());
+
+    // Put the key in a fake binary, at an offset no other pass would happen to accept.
+    let mut binary = vec![0xAAu8; 5000];
+    binary[1234..1234 + KEY_LEN].copy_from_slice(&key);
+    let range = 0..binary.len();
+    let hit = scan(&binary, &oracle, std::slice::from_ref(&range), 1, Tier::Strict)
+        .expect("the key must be recovered");
+    assert_eq!(hit.offset, 1234);
+    assert_eq!(hit.key, key);
+
+    // And that key really decrypts the files.
+    let opened = Pck::open(&pack, header, Some(&hit.key)).unwrap();
+    let stats = gore::extract::extract(&pack, &opened, dir.path(), Some(&hit.key)).unwrap();
+    assert_eq!(stats.written, 2);
+    assert_eq!(stats.decrypted, 2);
+    assert!(stats.checksum_errors.is_empty());
+    assert_eq!(
+        std::fs::read(dir.path().join("main.gd")).unwrap(),
+        b"extends Node\n"
+    );
+    assert_eq!(
+        gore::extract::verify_one_encrypted(&pack, &opened, &key).unwrap(),
+        Some("res://main.gd".to_string())
+    );
+}
+
+#[test]
+fn recovers_a_key_stored_as_hex_text() {
+    let key = [0x3cu8; KEY_LEN];
+    let files: Vec<(&str, &[u8])> = vec![("res://main.gd", b"extends Node\n")];
+    let pack = build_file_mode_pack(&files, &key);
+
+    let header = PckHeader::parse(&pack, 0, pack.len() as u64).unwrap();
+    let opened = Pck::open(&pack, header, None).unwrap();
+    let oracle = gore::keyfind::oracle_for_pack(&pack, &opened).unwrap().unwrap();
+
+    // The key as it appears in a decompiled script / config: 64 ASCII hex characters.
+    let mut binary = vec![0x00u8; 4096];
+    let hex = crypto::format_hex_key(&key);
+    binary[777..777 + hex.len()].copy_from_slice(hex.as_bytes());
+
+    let range = 0..binary.len();
+    let hit = gore::keyfind::scan_hex(
+        &binary,
+        &oracle,
+        std::slice::from_ref(&range),
+        1,
+        Tier::Strict,
+        &|_k| true,
+    )
+    .expect("a hex encoded key must be found");
+    assert_eq!(hit.offset, 777);
+    assert_eq!(hit.key, key);
+}
+
 #[test]
 fn finds_a_pack_appended_at_the_end_of_a_binary() {
     // Self contained executables can carry the pack at the very end, with a small
